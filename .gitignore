@@ -1,0 +1,10 @@
+kit/
+*.tar.gz
+*.jsonl
+transcripts/
+bundles/
+BRIEF.md
+requirements.json
+proto/
+node_modules/
+.DS_Store
