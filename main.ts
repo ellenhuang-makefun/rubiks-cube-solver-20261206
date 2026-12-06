@@ -1,9 +1,12 @@
 // Rubik's Cube solver for make.fun's "Build the best Rubik's Cube solver, 6 December 2026" bounty.
 // A from-scratch two-phase solver (Kociemba's algorithm, implemented here from the published
 // description of the method): phase 1 drives the cube into the subgroup <U, D, R2, L2, F2, B2>
-// using combined orientation/slice pruning tables, phase 2 finishes inside that subgroup with
-// combined permutation pruning tables. The search is iterative-deepening over the phase-1 depth
-// and is budgeted purely by node count, so two runs write identical bytes. No wall clock is read.
+// using combined orientation/slice pruning tables plus a twist/flip table, phase 2 finishes
+// inside that subgroup with combined permutation pruning tables. The search is
+// iterative-deepening over the phase-1 depth and is budgeted purely by node count, so two runs
+// write identical bytes. No wall clock is read. Cubes the first axis leaves long are retried
+// on the other two axes (with a cap of one less than the best length so far) and on the
+// inverse cube, and the shortest solution found is kept.
 import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
@@ -11,10 +14,13 @@ import { join } from 'node:path';
 // Node budget per cube for the main axis, and for each extra axis tried after it.
 // The search is budgeted purely by node count, so two runs write identical bytes.
 const AXIS0_NODES = 20_000_000;
-const EXTRA_AXIS_NODES = 15_000_000;
+const EXTRA_AXIS_NODES = 10_000_000;
 // A cube whose main-axis solution is this long or longer (or missing) is worth retrying
 // on the other two axes: the best two-phase length varies by axis, sometimes by 2-3 moves.
-const RETRY_AT_LEN = 20;
+const RETRY_AT_LEN = 19;
+// Budget for one inverse attempt (below), and the shortest best length that earns one.
+const INV_AXIS_NODES = 10_000_000;
+const INV_MIN_LEN = 19;
 // Longest solution the main search accepts. A cube it cannot solve in this length falls back
 // to a first-solution search with a longer cap.
 const MAX_LEN = 22;
@@ -333,13 +339,17 @@ function bfsPair(Na, Nb, nMoves, moveA, moveB) {
 }
 
 function buildPruning(T) {
-  // Phase 1: state = coordinate * 495 + slice.
+  // Phase 1: state = coordinate * 495 + slice. The third table pairs the two
+  // orientations against each other (min2phase's TwistFlip idea): its average
+  // distance is higher than either pair above, so the max of the three prunes
+  // the phase-1 tree harder. It costs one more BFS at startup (~1s).
   const sliceTwist = bfsPair(2187, 495, 18, T.twistMove, T.sliceMove);
   const sliceFlip = bfsPair(2048, 495, 18, T.flipMove, T.sliceMove);
+  const twistFlip = bfsPair(2187, 2048, 18, T.twistMove, T.flipMove);
   // Phase 2: state = permutation * 24 + slice permutation.
   const cPermSlice = bfsPair(40320, 24, 10, T.cPermMove, T.slicePermMove);
   const ePermSlice = bfsPair(40320, 24, 10, T.ePermMove, T.slicePermMove);
-  return { sliceTwist, sliceFlip, cPermSlice, ePermSlice };
+  return { sliceTwist, sliceFlip, twistFlip, cPermSlice, ePermSlice };
 }
 
 // ------------------------------------------------------------------ the search
@@ -381,7 +391,10 @@ function solveCube(C0, T, P, maxLen, nodeBudget, first) {
   const dist1 = (flip, twist, slice) => {
     const a = P.sliceFlip[flip * 495 + slice];
     const b = P.sliceTwist[twist * 495 + slice];
-    return a > b ? a : b;
+    let d = a > b ? a : b;
+    const c = P.twistFlip[twist * 2048 + flip];
+    if (c > d) d = c;
+    return d;
   };
   const dist2 = (cPerm, ePerm, slicePerm) => {
     const a = P.cPermSlice[cPerm * 24 + slicePerm];
@@ -458,6 +471,16 @@ function conjugate(C, R) {
   const Ri = invert(R);
   return mul(mul(Ri, C), R);
 }
+function invertMoves(moves) {
+  // Invert a move sequence: reverse the order, each move replaced by its inverse
+  // (quarter <-> counter-quarter, half stays half).
+  const out = new Array(moves.length);
+  for (let i = 0; i < moves.length; i++) {
+    const m = moves[moves.length - 1 - i];
+    out[i] = ((m / 3) | 0) * 3 + (m % 3 === 0 ? 2 : m % 3 === 2 ? 0 : 1);
+  }
+  return out;
+}
 function mapMoves(moves, phi) {
   return moves.map((m) => phi[(m / 3) | 0] * 3 + (m % 3));
 }
@@ -476,11 +499,24 @@ for (const id of ids) {
     moves = r0.moves;
     if (!moves || moves.length >= RETRY_AT_LEN) {
       for (const [R, phi] of [[ROTX, PHIX], [ROTZ, PHIZ]]) {
-        const r = solveCube(conjugate(cube, R), T, P, MAX_LEN, EXTRA_AXIS_NODES, false);
+        // Only a strictly shorter solution can help, so cap the search there:
+        // the extra axis then spends its budget on the depths that matter.
+        const ml = moves ? moves.length - 1 : MAX_LEN;
+        const r = solveCube(conjugate(cube, R), T, P, ml, EXTRA_AXIS_NODES, false);
         if (r.moves) {
           const mapped = mapMoves(r.moves, phi);
           if (!moves || mapped.length < moves.length) moves = mapped;
         }
+      }
+    }
+    if (moves && moves.length >= INV_MIN_LEN) {
+      // Inverse attempt (min2phase's idea): the inverse cube's two-phase search
+      // explores a different tree, and its solutions invert to solutions of this
+      // cube of the same length. Only a strictly shorter one can help.
+      const r3 = solveCube(invert(cube), T, P, moves.length - 1, INV_AXIS_NODES, false);
+      if (r3.moves) {
+        const back = invertMoves(r3.moves);
+        if (back.length < moves.length) moves = back;
       }
     }
     if (!moves) {
