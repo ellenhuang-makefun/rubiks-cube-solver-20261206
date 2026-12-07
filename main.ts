@@ -6,7 +6,9 @@
 // iterative-deepening over the phase-1 depth and is budgeted purely by node count, so two runs
 // write identical bytes. No wall clock is read. Cubes the first axis leaves long are retried
 // on the other two axes (with a cap of one less than the best length so far) and on the
-// inverse cube, and the shortest solution found is kept.
+// inverse cube, and the shortest solution found is kept. The inverse attempt is earned
+// by the main axis's length alone: even when an extra axis has already improved the
+// cube below the retry length, the inverse search still runs, since its tree differs.
 import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
@@ -18,7 +20,7 @@ const EXTRA_AXIS_NODES = 10_000_000;
 // A cube whose main-axis solution is this long or longer (or missing) is worth retrying
 // on the other two axes: the best two-phase length varies by axis, sometimes by 2-3 moves.
 const RETRY_AT_LEN = 19;
-// Budget for one inverse attempt (below), and the shortest best length that earns one.
+// Budget for one inverse attempt (below), and the shortest main-axis length that earns one.
 const INV_AXIS_NODES = 10_000_000;
 const INV_MIN_LEN = 19;
 // Longest solution the main search accepts. A cube it cannot solve in this length falls back
@@ -58,14 +60,15 @@ function invert(C) {
   return { cp, co, ep, eo };
 }
 // A move number is face*3 + power (0 quarter, 1 half, 2 counter-quarter). Applies it in place.
+const _tcp = new Array(8), _tco = new Array(8), _tep = new Array(12), _teo = new Array(12);
 function applyMove(C, m) {
   const face = BASIC[(m / 3) | 0];
   const times = (m % 3) + 1;
   for (let k = 0; k < times; k++) {
-    const cp = new Array(8), co = new Array(8), ep = new Array(12), eo = new Array(12);
-    for (let i = 0; i < 8; i++) { const f = face.cp[i]; cp[i] = C.cp[f]; co[i] = (C.co[f] + face.co[i]) % 3; }
-    for (let i = 0; i < 12; i++) { const f = face.ep[i]; ep[i] = C.ep[f]; eo[i] = (C.eo[f] + face.eo[i]) % 2; }
-    C.cp = cp; C.co = co; C.ep = ep; C.eo = eo;
+    for (let i = 0; i < 8; i++) { _tcp[i] = C.cp[i]; _tco[i] = C.co[i]; }
+    for (let i = 0; i < 12; i++) { _tep[i] = C.ep[i]; _teo[i] = C.eo[i]; }
+    for (let i = 0; i < 8; i++) { const f = face.cp[i]; C.cp[i] = _tcp[f]; const v = _tco[f] + face.co[i]; C.co[i] = v >= 3 ? v - 3 : v; }
+    for (let i = 0; i < 12; i++) { const f = face.ep[i]; C.ep[i] = _tep[f]; C.eo[i] = _teo[f] ^ face.eo[i]; }
   }
   return C;
 }
@@ -371,6 +374,7 @@ for (let last = 0; last < 7; last++) {
   NEXT1.push(Int8Array.from(a));
   NEXT2.push(Int8Array.from(b));
 }
+const FACE_OF = Int8Array.from({ length: 18 }, (_, m) => (m / 3) | 0);
 const IN_P2 = new Uint8Array(18);
 for (const m of P2MOVES) IN_P2[m] = 1;
 
@@ -388,30 +392,23 @@ function solveCube(C0, T, P, maxLen, nodeBudget, first) {
   let spent = 0;
   let stop = false;
 
-  const dist1 = (flip, twist, slice) => {
-    const a = P.sliceFlip[flip * 495 + slice];
-    const b = P.sliceTwist[twist * 495 + slice];
-    let d = a > b ? a : b;
-    const c = P.twistFlip[twist * 2048 + flip];
-    if (c > d) d = c;
-    return d;
-  };
-  const dist2 = (cPerm, ePerm, slicePerm) => {
-    const a = P.cPermSlice[cPerm * 24 + slicePerm];
-    const b = P.ePermSlice[ePerm * 24 + slicePerm];
-    return a > b ? a : b;
-  };
+  const SF = P.sliceFlip, ST = P.sliceTwist, TF = P.twistFlip;
+  const CPS = P.cPermSlice, EPS = P.ePermSlice;
+  const FM = T.flipMove, TM = T.twistMove, SM = T.sliceMove;
+  const CPM = T.cPermMove, EPM = T.ePermMove, SPM = T.slicePermMove;
 
   function phase2(depth, togo, cPerm, ePerm, slicePerm, last) {
     if (++spent > nodeBudget) { stop = true; return false; }
-    if (togo === 0) return dist2(cPerm, ePerm, slicePerm) === 0;
-    if (dist2(cPerm, ePerm, slicePerm) > togo) return false;
+    const _a = CPS[cPerm * 24 + slicePerm], _b = EPS[ePerm * 24 + slicePerm];
+    const _d = _a > _b ? _a : _b;
+    if (togo === 0) return _d === 0;
+    if (_d > togo) return false;
     const next = NEXT2[last];
     for (let k = 0; k < next.length; k++) {
       const m = next[k];
       const ki = P2IDX[m];
       path[depth] = m;
-      if (phase2(depth + 1, togo - 1, T.cPermMove[cPerm * 10 + ki], T.ePermMove[ePerm * 10 + ki], T.slicePermMove[slicePerm * 10 + ki], (m / 3) | 0)) return true;
+      if (phase2(depth + 1, togo - 1, CPM[cPerm * 10 + ki], EPM[ePerm * 10 + ki], SPM[slicePerm * 10 + ki], FACE_OF[m])) return true;
       if (stop) return false;
     }
     return false;
@@ -424,8 +421,9 @@ function solveCube(C0, T, P, maxLen, nodeBudget, first) {
     const cPerm = getCPerm(C);
     const ePerm = getEPerm(C);
     const slicePerm = getSlicePerm(C);
-    const last = d1 === 0 ? 6 : (path[d1 - 1] / 3) | 0;
-    const d2min = dist2(cPerm, ePerm, slicePerm);
+    const last = d1 === 0 ? 6 : FACE_OF[path[d1 - 1]];
+    const _da = CPS[cPerm * 24 + slicePerm], _db = EPS[ePerm * 24 + slicePerm];
+    const d2min = _da > _db ? _da : _db;
     for (let d2 = d2min; d1 + d2 < bestLen; d2++) {
       if (phase2(d1, d2, cPerm, ePerm, slicePerm, last)) {
         best = Array.from(path.subarray(0, d1 + d2));
@@ -439,16 +437,18 @@ function solveCube(C0, T, P, maxLen, nodeBudget, first) {
 
   function phase1(depth, togo, flip, twist, slice, last) {
     if (++spent > nodeBudget) { stop = true; return; }
+    const _a = SF[flip * 495 + slice], _b = ST[twist * 495 + slice], _c = TF[twist * 2048 + flip];
+    let _d = _a > _b ? _a : _b; if (_c > _d) _d = _c;
     if (togo === 0) {
-      if (dist1(flip, twist, slice) === 0 && (depth === 0 || !IN_P2[path[depth - 1]])) startPhase2(depth);
+      if (_d === 0 && (depth === 0 || !IN_P2[path[depth - 1]])) startPhase2(depth);
       return;
     }
-    if (dist1(flip, twist, slice) > togo) return;
+    if (_d > togo) return;
     const next = NEXT1[last];
     for (let k = 0; k < next.length; k++) {
       const m = next[k];
       path[depth] = m;
-      phase1(depth + 1, togo - 1, T.flipMove[flip * 18 + m], T.twistMove[twist * 18 + m], T.sliceMove[slice * 18 + m], (m / 3) | 0);
+      phase1(depth + 1, togo - 1, FM[flip * 18 + m], TM[twist * 18 + m], SM[slice * 18 + m], FACE_OF[m]);
       if (stop) return;
     }
   }
@@ -497,6 +497,7 @@ for (const id of ids) {
   if (cube !== null) {
     const r0 = solveCube(cube, T, P, MAX_LEN, AXIS0_NODES, false);
     moves = r0.moves;
+    const axis0Len = moves ? moves.length : MAX_LEN + 1;
     if (!moves || moves.length >= RETRY_AT_LEN) {
       for (const [R, phi] of [[ROTX, PHIX], [ROTZ, PHIZ]]) {
         // Only a strictly shorter solution can help, so cap the search there:
@@ -509,7 +510,7 @@ for (const id of ids) {
         }
       }
     }
-    if (moves && moves.length >= INV_MIN_LEN) {
+    if (moves && axis0Len >= INV_MIN_LEN) {
       // Inverse attempt (min2phase's idea): the inverse cube's two-phase search
       // explores a different tree, and its solutions invert to solutions of this
       // cube of the same length. Only a strictly shorter one can help.
